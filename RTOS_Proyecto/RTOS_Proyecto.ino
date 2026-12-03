@@ -21,10 +21,10 @@ Madgwick filtro;
 BluetoothSerial SerialBT;
 Adafruit_PWMServoDriver servos = Adafruit_PWMServoDriver(0x40);
 
-unsigned int pos0=172; // ancho de pulso en cuentas para pocicion 0°
-unsigned int pos180=565; // ancho de pulso en cuentas para la pocicion 180°
+unsigned int pos0=120; // ancho de pulso en cuentas para pocicion 0°
+unsigned int pos180=560; // ancho de pulso en cuentas para la pocicion 180°
 
-TaskHandle_t /*Task1,*/ Task2, Task3; //Task4, Task5;
+TaskHandle_t Task1, Task2, Task3, Task4, Task5, Task6;
 
 //I2C SERVOS = SLC->22, SDA->21
 const int BMI_CS = 5;   
@@ -33,15 +33,22 @@ const int BMI_SDO = 19; //MISO
 const int BMI_SCL = 18; //SCK
 const int BUZZ = 25;
 const int LED = 26;
+const int MOT1 = 27;
+const int MOT2 = 33;
 
-//void F_alarma(void* p);
+void F_alarma(void* p);
 void F_bmi(void* p);
 void F_sendBMI(void* p);
-//void F_receive(void* p);
-//void F_PWM(void* p);
+void F_receive(void* p);
+void F_PWM(void* p);
+void F_Motor(void* p);
 
 
 void setup() {
+  pinMode(LED,OUTPUT);
+  pinMode(BUZZ,OUTPUT);
+  pinMode(MOT1,OUTPUT);
+  pinMode(MOT2,OUTPUT);
   servos.begin();  
   servos.setPWMFreq(60);
   SPI.begin(BMI_SCL, BMI_SDO, BMI_SDA, BMI_CS);
@@ -69,11 +76,12 @@ void setup() {
   else 
     Serial.println("Error de conexion");
 
-  //xTaskCreate(F_alarma, "Alarma",2048,NULL,1,&Task1);
+  xTaskCreate(F_alarma, "Alarma",2048,NULL,1,&Task1);
   xTaskCreate(F_bmi, "LecturaBMI", 4096, NULL, 2, &Task2);
   xTaskCreate(F_sendBMI, "EnviarBMI", 4096, NULL, 1, &Task3);
-  //xTaskCreate(F_receive, "Recibir", 4096, NULL, 2, &Task4);
-  //xTaskCreate(F_PWM, "PWM", 4096, NULL, 2, &Task5);
+  xTaskCreate(F_receive, "Recibir", 4096, NULL, 2, &Task4);
+  xTaskCreate(F_PWM, "PWM", 4096, NULL, 2, &Task5);
+  xTaskCreate(F_Motor, "Motores", 4096, NULL, 2, &Task6);
 }
 
 void loop() {}
@@ -83,6 +91,7 @@ void F_alarma(void* p){
     vTaskDelay(100/portTICK_PERIOD_MS);
   }
 }
+
 void F_bmi(void* p){
   float gx=0, gy=0, gz=0;
   while(1){
@@ -141,7 +150,7 @@ void F_sendBMI(void* p){
     vTaskDelay(10/portTICK_PERIOD_MS);
   }
 }
-/*void F_receivePWM(void* p){
+void F_receivePWM(void* p){
   while(1){
     vTaskDelay(100/portTICK_PERIOD_MS);
   }
@@ -149,6 +158,19 @@ void F_sendBMI(void* p){
 
 void F_PWM(void* p){
   while(1){
+    for(int i = 0 ; i < 6 ; i++){
+      angulo[i] = constrain(angulo, 0, 180);
+      duty[i] = map(angulo, 0, 180, pos0, pos180);
+      servos.setPWM(i,0,duty[i]);
+    }
     vTaskDelay(100/portTICK_PERIOD_MS);
   }
-}*/
+}
+
+void F_Motor(void* p){
+  while(1){
+    digitalWrite(MOT1, (motor1 > 0) ? HIGH : LOW);
+    digitalWrite(MOT2, (motor2 > 0) ? HIGH : LOW);
+    vTaskDelay(100/portTICK_PERIOD_MS);
+  }
+}
