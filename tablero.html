@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tablero de vuelo RTOS</title>
+<!--
+Este tablero NO calcula nada: sólo muestra lo que manda la ESP32 y le envía los controles.
+RECIBE (una línea JSON por UART, 115200):
+  {"mensajes":["..."],"estado":1-4,"roll":°,"pitch":°,"h":pies,"modo_despegue":bool,"tren_desplegado":bool,"alarma":bool,"advertencia":bool,"buzzer":bool}
+ENVÍA (una línea JSON cada 100 ms y al cambiar un control):
+  {"motores":0-100,"permiso":bool,"descenso_autorizado":bool,"riesgo_colision":bool}
+  (los dos motores comparten el mismo PWM, por eso hay un solo control)
+Regla de visualización pedida: tren DESPLEGADO si h < 1000 ft, RETRAÍDO si h >= 1000 ft.
+-->
+<style>
+:root{
+  --bg:#070b12;--bg2:#0b111b;--pn:#0f1622;--pn2:#131c2b;--bd:#1f2a3a;--bd2:#2a3950;
+  --tx:#e6edf6;--mu:#7d8ba1;--dim:#4a5870;
+  --cy:#38d6ff;--cy2:#1aa3d1;--ok:#2ee59d;--wn:#ffc23d;--al:#ff4f5e;
+  --mono:"JetBrains Mono","Cascadia Mono",ui-monospace,Consolas,monospace;
+  color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;padding:14px;color:var(--tx);font:14px/1.45 "Segoe UI",system-ui,sans-serif;
+  background:radial-gradient(1200px 600px at 70% -10%,#12233b 0%,transparent 60%),
+             radial-gradient(900px 500px at -10% 110%,#0d2030 0%,transparent 55%),var(--bg)}
+
+/* ---------- Barra superior ---------- */
+.top{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+.brand{display:flex;align-items:center;gap:10px;margin-right:auto}
+.brand svg{width:34px;height:34px}
+.brand h1{margin:0;font-size:17px;letter-spacing:.04em}
+.brand small{display:block;color:var(--mu);font-size:11px;letter-spacing:.12em;text-transform:uppercase}
+select,button,input[type=text]{background:var(--pn2);color:var(--tx);border:1px solid var(--bd2);border-radius:8px;padding:7px 11px;font:inherit}
+button{cursor:pointer;transition:border-color .15s,background .15s}
+button:hover{border-color:var(--cy)}
+#cn{background:linear-gradient(180deg,#1b6f93,#14506b);border-color:#2a8fb8;font-weight:600}
+#cn[data-on]{background:var(--pn2);border-color:var(--bd2)}
+:focus-visible{outline:2px solid var(--cy);outline-offset:2px}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border:1px solid var(--bd2);border-radius:999px;background:var(--pn);font-size:12px;color:var(--mu)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--dim)}
+.dot.ok{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+.dot.bad{background:var(--al);box-shadow:0 0 10px var(--al)}
+
+/* ---------- Banner de estado ---------- */
+#ban{position:relative;font:700 17px/1.2 var(--mono);letter-spacing:.06em;text-transform:uppercase;text-align:center;
+  padding:12px 16px;border-radius:10px;margin-bottom:12px;border:1px solid;background:var(--pn)}
+#ban.ok{color:var(--ok);border-color:#1d5a44;background:linear-gradient(90deg,#0b1f1a,#0f1622 40%,#0f1622 60%,#0b1f1a)}
+#ban.wn{color:var(--wn);border-color:#6b5317;background:linear-gradient(90deg,#2a2109,#16130a 40%,#16130a 60%,#2a2109)}
+#ban.al{color:#fff;border-color:var(--al);background:linear-gradient(90deg,#5a1119,#2a0b10 40%,#2a0b10 60%,#5a1119)}
+@media(prefers-reduced-motion:no-preference){#ban.al{animation:blink 1s steps(2) infinite}}
+@keyframes blink{50%{background:#3a0d14;color:var(--al)}}
+
+/* ---------- Paneles ---------- */
+.g1,.g2{display:grid;gap:12px;margin-bottom:12px}
+.g1{grid-template-columns:230px minmax(0,1fr) 270px}
+.g2{grid-template-columns:minmax(0,1fr) minmax(0,1.5fr) minmax(0,.9fr)}
+.p{background:linear-gradient(180deg,var(--pn2),var(--pn));border:1px solid var(--bd);border-radius:12px;padding:12px 14px;
+  box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 8px 24px rgba(0,0,0,.35)}
+h2{margin:0 0 10px;font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--mu);display:flex;align-items:center;gap:8px}
+h2::before{content:"";width:3px;height:12px;border-radius:2px;background:var(--cy)}
+.sub{margin-top:14px}
+
+/* Escalera de estados */
+.lad{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.lad div{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid var(--bd);border-radius:8px;color:var(--mu);background:var(--bg2);transition:all .2s}
+.lad div b{font:700 13px var(--mono);color:var(--dim)}
+.lad div span{font-size:12px}
+.lad div small{font:11px var(--mono);color:var(--dim)}
+.lad div.a{border-color:var(--cy);color:var(--tx);background:linear-gradient(90deg,rgba(56,214,255,.18),rgba(56,214,255,.04));box-shadow:0 0 0 1px rgba(56,214,255,.25),0 0 18px rgba(56,214,255,.12)}
+.lad div.a b{color:var(--cy)}
+.kv{display:flex;justify-content:space-between;align-items:baseline;padding:7px 0;border-top:1px dashed var(--bd)}
+.kv span{color:var(--mu);font-size:12px}
+.kv b{font:700 14px var(--mono)}
+
+/* Actitud */
+.vis{display:flex;gap:12px;align-items:stretch;justify-content:center}
+.vis svg{flex:none;height:clamp(200px,34vh,330px);width:auto}
+#c3{flex:1 1 0;min-width:0;height:clamp(200px,34vh,330px);border:1px solid var(--bd);border-radius:10px;
+  background:radial-gradient(circle at 50% 40%,#132238,#0a111c 70%)}
+.rd{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.rd div{background:var(--bg2);border:1px solid var(--bd);border-radius:8px;padding:6px 12px;display:flex;justify-content:space-between;align-items:baseline}
+.rd span{color:var(--mu);font-size:11px;letter-spacing:.12em;text-transform:uppercase}
+.big{font:700 26px/1 var(--mono);color:var(--cy);font-variant-numeric:tabular-nums}
+
+/* Motores */
+.thr{display:flex;align-items:baseline;justify-content:space-between}
+.thr .big{font-size:34px}
+.bar{height:12px;background:var(--bg2);border:1px solid var(--bd);border-radius:7px;overflow:hidden;margin:8px 0 4px}
+.bar i{display:block;height:100%;width:100%;border-radius:6px;background:linear-gradient(90deg,var(--cy2),var(--cy));box-shadow:0 0 12px rgba(56,214,255,.5);transition:width .12s}
+.ticks{display:flex;justify-content:space-between;font:10px var(--mono);color:var(--dim)}
+
+/* Indicadores (anunciadores) */
+.lamps{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.lamp{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:8px;border:1px solid var(--bd);background:var(--bg2);
+  font:700 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);transition:all .15s}
+.lamp b{width:10px;height:10px;border-radius:50%;background:#1b2433;flex:none}
+.lamp.ok{color:var(--ok);border-color:#1d5a44;background:#0b1f1a}.lamp.ok b{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+.lamp.wn{color:var(--wn);border-color:#6b5317;background:#231c08}.lamp.wn b{background:var(--wn);box-shadow:0 0 10px var(--wn)}
+.lamp.al{color:var(--al);border-color:#7a1e28;background:#2a0b10}.lamp.al b{background:var(--al);box-shadow:0 0 10px var(--al)}
+
+/* Mensajes */
+#msgs{max-height:clamp(130px,24vh,240px);overflow:auto;display:flex;flex-direction:column;gap:6px}
+#msgs div{padding:8px 11px;border-radius:7px;border:1px solid var(--bd);border-left:3px solid var(--cy);background:var(--bg2);font:600 12px var(--mono);letter-spacing:.02em}
+#msgs .ok{border-left-color:var(--ok)}#msgs .wn{border-left-color:var(--wn);color:#ffe2a3}#msgs .al{border-left-color:var(--al);color:#ffc2c8}
+#msgs .none{color:var(--dim);border-left-color:var(--bd2);font-weight:400}
+
+/* Controles */
+.ctlw{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:14px;align-items:start}
+.thlab{display:flex;justify-content:space-between;align-items:baseline;color:var(--mu);font-size:12px;margin-bottom:6px}
+.thlab b{font:700 20px var(--mono);color:var(--tx)}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:10px;border-radius:6px;cursor:pointer;
+  background:linear-gradient(90deg,var(--cy) 0 var(--v,100%),var(--bg2) var(--v,100%) 100%);border:1px solid var(--bd2)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#eaf6ff;border:3px solid var(--cy);box-shadow:0 0 12px rgba(56,214,255,.6)}
+input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#eaf6ff;border:3px solid var(--cy);box-shadow:0 0 12px rgba(56,214,255,.6)}
+.pre{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.pre button{flex:1;padding:5px 0;font:600 12px var(--mono);border-radius:6px}
+.pre button.sel{border-color:var(--cy);color:var(--cy);background:rgba(56,214,255,.08)}
+.sw{display:flex;flex-direction:column;gap:8px}
+.sw label{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--bd);border-radius:8px;background:var(--bg2);font-size:13px;cursor:pointer}
+input[type=checkbox]{-webkit-appearance:none;appearance:none;flex:none;width:38px;height:22px;border-radius:999px;background:#1b2433;border:1px solid var(--bd2);position:relative;cursor:pointer;transition:background .15s}
+input[type=checkbox]::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--mu);transition:transform .15s,background .15s}
+input[type=checkbox]:checked{background:rgba(46,229,157,.25);border-color:var(--ok)}
+input[type=checkbox]:checked::after{transform:translateX(16px);background:var(--ok)}
+#co:checked{background:rgba(255,79,94,.25);border-color:var(--al)}#co:checked::after{background:var(--al)}
+
+/* Prueba de interfaz */
+.demo{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.demo label{font-size:12px;color:var(--mu)}
+.demo .sw2{display:flex;align-items:center;gap:8px}
+.hide{display:none}
+
+@media(max-width:1150px){.g1,.g2{grid-template-columns:1fr}.vis{flex-wrap:wrap}.ctlw{grid-template-columns:1fr}}
+</style></head><body>
+
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="none" stroke="#38d6ff" stroke-width="2" opacity=".5"/><path d="M20 7l3 10 11 4-11 3-3 9-3-9-11-3 11-4z" fill="#38d6ff"/></svg>
+    <div><h1>Tablero de vuelo</h1><small>RTOS · STM32F411 + ESP32</small></div>
+  </div>
+  <select id="src" aria-label="Fuente"><option value="ser">ESP32 (USB · 115200)</option><option value="demo">Prueba de interfaz</option></select>
+  <button id="cn">Conectar</button>
+  <span class="pill"><i class="dot" id="cd"></i><span id="ct">Sin datos</span></span>
+</header>
+
+<div id="ban" class="ok" role="status" aria-live="polite">ESPERANDO DATOS DE LA ESP32</div>
+
+<div class="g1">
+  <section class="p"><h2>Estado de vuelo</h2>
+    <div class="lad">
+      <div id="e4"><span><b>E4</b>&nbsp; Techo de vuelo</span><small>≥20,000</small></div>
+      <div id="e3"><span><b>E3</b>&nbsp; Crucero</span><small>≥18,000</small></div>
+      <div id="e2"><span><b>E2</b>&nbsp; Ascenso/Descenso</span><small>≥1,000</small></div>
+      <div id="e1"><span><b>E1</b>&nbsp; Despegue/Aterrizaje</span><small>0 ft</small></div>
+    </div>
+    <div class="kv"><span>Modo (E1)</span><b id="md">—</b></div>
+    <div class="kv"><span>Tren de aterrizaje</span><b id="gr">—</b></div>
+    <div class="kv"><span>Altura</span><b id="alt">0 ft</b></div>
+  </section>
+
+  <section class="p"><h2>Actitud y modelo 3D</h2>
+    <div class="vis">
+      <svg viewBox="-60 -60 120 120" role="img" aria-label="Horizonte artificial">
+        <defs>
+          <clipPath id="cp"><circle r="52"/></clipPath>
+          <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b4f8f"/><stop offset="1" stop-color="#3a8fd6"/></linearGradient>
+          <linearGradient id="gnd" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8a5a2b"/><stop offset="1" stop-color="#4a2d14"/></linearGradient>
+        </defs>
+        <circle r="58" fill="#0a111c" stroke="#1f2a3a" stroke-width="2"/>
+        <g clip-path="url(#cp)"><g id="hz">
+          <rect x="-150" y="-150" width="300" height="150" fill="url(#sky)"/>
+          <rect x="-150" y="0" width="300" height="150" fill="url(#gnd)"/>
+          <line x1="-150" x2="150" stroke="#fff" stroke-width="1.2"/>
+          <g stroke="#fff" stroke-width=".8" opacity=".85" font-size="5" fill="#fff" font-family="monospace">
+            <line x1="-12" x2="12" y1="-10" y2="-10"/><text x="14" y="-8.5">10</text>
+            <line x1="-18" x2="18" y1="-20" y2="-20"/><text x="20" y="-18.5">20</text>
+            <line x1="-12" x2="12" y1="-30" y2="-30"/><text x="14" y="-28.5">30</text>
+            <line x1="-12" x2="12" y1="10" y2="10"/><text x="14" y="11.5">10</text>
+            <line x1="-18" x2="18" y1="20" y2="20"/><text x="20" y="21.5">20</text>
+            <line x1="-12" x2="12" y1="30" y2="30"/><text x="14" y="31.5">30</text>
+          </g>
+        </g></g>
+        <g stroke="#cfe9ff" stroke-width="1.2" opacity=".8">
+          <line x1="0" y1="-52" x2="0" y2="-46"/>
+          <line x1="-26" y1="-45" x2="-23" y2="-40"/><line x1="26" y1="-45" x2="23" y2="-40"/>
+          <line x1="-45" y1="-26" x2="-40" y2="-23"/><line x1="45" y1="-26" x2="40" y2="-23"/>
+        </g>
+        <circle r="52" fill="none" stroke="#2a3950" stroke-width="1.5"/>
+        <path d="M-34 0H-12l4 5M34 0H12l-4 5" fill="none" stroke="#ffc23d" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle r="2" fill="#ffc23d"/>
+      </svg>
+      <canvas id="c3" width="640" height="440" role="img" aria-label="Modelo 3D del avión"></canvas>
+    </div>
+    <div class="rd">
+      <div><span>Cabeceo</span><b class="big" id="pv">0.0°</b></div>
+      <div><span>Alabeo</span><b class="big" id="rv">0.0°</b></div>
+    </div>
+  </section>
+
+  <section class="p"><h2>Motores</h2>
+    <div class="thr"><span style="color:var(--mu);font-size:12px">Potencia · ambos motores</span><b class="big" id="mv">100%</b></div>
+    <div class="bar"><i id="mb"></i></div>
+    <div class="ticks"><span>0</span><span>30</span><span>50</span><span>70</span><span>100</span></div>
+    <h2 class="sub">Indicadores</h2>
+    <div class="lamps">
+      <div class="lamp" id="l1"><b></b>Normal</div>
+      <div class="lamp" id="l2"><b></b>Advertencia</div>
+      <div class="lamp" id="l3"><b></b>Alarma</div>
+      <div class="lamp" id="l4"><b></b>Buzzer</div>
+    </div>
+  </section>
+</div>
+
+<div class="g2">
+  <section class="p"><h2>Mensajes de la ESP32</h2><div id="msgs"></div></section>
+
+  <section class="p"><h2>Controles (se envían a la ESP32)</h2>
+    <div class="ctlw">
+      <div>
+        <div class="thlab"><span>Motores</span><b><span id="mm">100</span>%</b></div>
+        <input type="range" id="sm" min="0" max="100" value="100" aria-label="Potencia de los motores">
+        <div class="pre" id="pre">
+          <button data-v="0">0</button><button data-v="30">30</button><button data-v="50">50</button><button data-v="70">70</button><button data-v="100">100</button>
+        </div>
+      </div>
+      <div class="sw">
+        <label>Permiso de despegue <input type="checkbox" id="pe"></label>
+        <label>Descenso autorizado <input type="checkbox" id="de"></label>
+        <label>Riesgo de colisión <input type="checkbox" id="co"></label>
+      </div>
+    </div>
+  </section>
+
+  <section class="p" id="demop"><h2>Prueba de interfaz (sin ESP32)</h2>
+    <div class="demo">
+      <label>Estado<select id="d0" style="width:100%"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+      <label>Altura <span id="d3v">0</span> ft<input type="range" id="d3" min="0" max="22000" step="100" value="0"></label>
+      <label>Alabeo <span id="d1v">0</span>°<input type="range" id="d1" min="-90" max="90" value="0"></label>
+      <label>Cabeceo <span id="d2v">0</span>°<input type="range" id="d2" min="-45" max="45" value="0"></label>
+      <label class="sw2"><input type="checkbox" id="d4" checked> modo_despegue</label><label class="sw2"><input type="checkbox" id="d5"> alarma</label>
+      <label class="sw2"><input type="checkbox" id="d6"> advertencia</label><label class="sw2"><input type="checkbox" id="d7"> buzzer</label>
+      <label style="grid-column:1/3">Mensajes (separados por ;)<input type="text" id="d8" style="width:100%" value="PELIGRO: AJUSTAR ANGULO. POSIBLE PERDIDA DE CONTROL"></label>
+    </div>
+  </section>
+</div>
+
+<script>
+const $=i=>document.getElementById(i);
+const S={st:1,modo:true,alarma:false,adv:false,buz:false,msgs:[],roll:0,pitch:0,h:0,gear:'DESPLEGADO',M:100,rx:0};
+let conn=null,demo=false,tick=0;
+const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+// ---- Entrada: sólo guarda lo que manda la ESP32 (las líneas que no son JSON se ignoran) ----
+function parse(line){let o;try{o=JSON.parse(line)}catch{return}if(o&&typeof o=='object')ingest(o)}
+function ingest(o){
+  if(o.estado!=null)S.st=+o.estado;if(o.roll!=null)S.roll=+o.roll;if(o.pitch!=null)S.pitch=+o.pitch;if(o.h!=null)S.h=+o.h;
+  S.modo=!!o.modo_despegue;S.alarma=!!o.alarma;S.adv=!!o.advertencia;S.buz=!!o.buzzer;
+  S.msgs=Array.isArray(o.mensajes)?o.mensajes:[];
+  S.gear=S.h<1000?'DESPLEGADO':'RETRAÍDO'; // regla de visualización: < 1000 ft desplegado, >= 1000 ft retraído
+  S.rx=performance.now();render()}
+
+function render(){
+  const now=performance.now(),lv=S.alarma?'al':S.adv?'wn':'ok',ok=S.rx&&now-S.rx<=1000;
+  $('ban').className=lv;$('ban').textContent=S.msgs[0]||(!S.rx?'ESPERANDO DATOS DE LA ESP32':S.alarma?'ALARMA':S.adv?'ADVERTENCIA':'OPERACIÓN NORMAL');
+  $('msgs').innerHTML=S.msgs.length?S.msgs.map(m=>`<div class="${lv}">${esc(m)}</div>`).join(''):'<div class="none">Sin mensajes</div>';
+  [1,2,3,4].forEach(i=>$('e'+i).className=S.st==i?'a':'');
+  $('md').textContent=S.modo?'DESPEGUE':'ATERRIZAJE';$('gr').textContent=S.gear;$('alt').textContent=Math.round(S.h).toLocaleString('en-US')+' ft';
+  $('pv').textContent=S.pitch.toFixed(1)+'°';$('rv').textContent=S.roll.toFixed(1)+'°';
+  $('hz').setAttribute('transform',`rotate(${-S.roll}) translate(0 ${Math.max(-40,Math.min(40,S.pitch))})`);
+  $('mv').textContent=S.M+'%';$('mb').style.width=S.M+'%';$('mm').textContent=S.M;
+  $('sm').style.setProperty('--v',S.M+'%');
+  document.querySelectorAll('#pre button').forEach(b=>b.classList.toggle('sel',+b.dataset.v===S.M));
+  $('l1').className='lamp'+(!S.alarma&&!S.adv&&S.rx?' ok':'');$('l2').className='lamp'+(S.adv?' wn':'');$('l3').className='lamp'+(S.alarma?' al':'');$('l4').className='lamp'+(S.buz?' al':'');
+  $('cd').className='dot '+(ok?'ok':'bad');$('ct').textContent=ok?'Recibiendo datos':'Sin datos';
+  draw3()}
+
+// ---- Modelo 3D (canvas, sin librerías) ----
+const D=Math.PI/180,hx=h=>[1,3,5].map(i=>parseInt(h.substr(i,2),16));
+function box(cx,cy,cz,a,b,c,col){const P=[];for(const x of[-1,1])for(const y of[-1,1])for(const z of[-1,1])P.push([cx+x*a,cy+y*b,cz+z*c]);
+  return[[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]].map(f=>({v:f.map(i=>P[i]),c:col}))}
+function eng(p){p=Math.max(0,Math.min(1,p/100));return'#'+[255*(1-p),190*p,60].map(v=>Math.round(v).toString(16).padStart(2,'0')).join('')}
+let spL=0,spR=0;
+function loft(sec,c){const F=[],P=sec.map(([z,w,h,y])=>[[-w,y+h,z],[w,y+h,z],[w,y-h,z],[-w,y-h,z]]);
+  for(let i=0;i<P.length-1;i++){const a=P[i],b=P[i+1];F.push({v:[a[0],a[1],b[1],b[0]],c:c.t},{v:[a[1],a[2],b[2],b[1]],c:c.s},{v:[a[2],a[3],b[3],b[2]],c:c.b},{v:[a[3],a[0],b[0],b[3]],c:c.s})}
+  F.push({v:P[0],c:c.s},{v:P[P.length-1],c:c.s});return F}
+const strip=(a,b,t,c)=>({v:[[a[0],a[1],a[2]-t],[a[0],a[1],a[2]+t],[b[0],b[1],b[2]+t],[b[0],b[1],b[2]-t]],c});
+function blade(cx,cy,cz,th,c){const d=[Math.cos(th)*.85,Math.sin(th)*.85],q=[-Math.sin(th)*.07,Math.cos(th)*.07];
+  return{v:[[cx+d[0]+q[0],cy+d[1]+q[1],cz],[cx+d[0]-q[0],cy+d[1]-q[1],cz],[cx-d[0]-q[0],cy-d[1]-q[1],cz],[cx-d[0]+q[0],cy-d[1]+q[1],cz]],c}}
+function planeFaces(){ // Cessna 337 Skymaster: motores en tándem (delantero y trasero), ala alta con montante, dos botalones y cola en H
+  const W=hx('#eef1f5'),T=hx('#f7f9fb'),M=hx('#7a1f2e'),R=hx('#d9342b'),G=hx('#8d98a6'),K=[30,30,30],Gy=[70,70,70],N=[29,53,87];
+  const cone=(z0,y,r,za,c)=>{const q=[[-r,-r],[r,-r],[r,r],[-r,r]];return q.map((a,i)=>({v:[[a[0],y+a[1],z0],[q[(i+1)%4][0],y+q[(i+1)%4][1],z0],[0,y,za]],c}))};
+  let F=loft([[3.2,.18,.2,-.05],[2.7,.45,.4,-.08],[1.8,.55,.55,0],[.2,.55,.6,.05],[-1,.5,.5,.1],[-1.9,.3,.3,.15]],{t:T,s:W,b:G});
+  for(const x of[-1,1])F.push(...box(x*.56,.02,1,.012,.045,.8,R),...box(x*.56,-.1,1,.012,.025,.8,M),...box(x*.565,.3,.7,.015,.17,.75,N));
+  F.push(...box(0,.52,1.85,.4,.12,.05,N),...box(0,.74,.4,.3,.1,.6,W));
+  for(let i=-4;i<4;i++)F.push(...box(i+.5,.88,.4,.5,.06,.75,T));
+  F.push(...box(-3.92,.88,.4,.1,.065,.76,[34,34,34]),...box(3.92,.88,.4,.1,.065,.76,[34,34,34]));
+  for(const x of[-1,1])F.push(strip([x*.5,-.35,.45],[x*2.3,.84,.45],.07,hx('#e8ecf0')));
+  const prism=(pts,x,t,c)=>{const A=pts.map(([y,z])=>[x-t,y,z]),B2=pts.map(([y,z])=>[x+t,y,z]),Q=[{v:A,c},{v:B2,c}];for(let i=0;i<pts.length;i++){const j=(i+1)%pts.length;Q.push({v:[A[i],A[j],B2[j],B2[i]],c})}return Q};
+  const boom=loft([[1.4,.1,.1,.62],[-2,.09,.09,.62],[-5.2,.07,.07,.62]],{t:M,s:M,b:M});
+  for(const x of[-1.6,1.6]){F.push(...boom.map(f=>({v:f.v.map(q=>[q[0]+x,q[1],q[2]]),c:f.c})));
+    F.push(...prism([[.65,-4.2],[1.85,-4.95],[1.85,-5.3],[.65,-5.3]],x,.035,W),...prism([[.66,-5.3],[1.84,-5.3],[1.84,-5.36],[.66,-5.36]],x,.04,hx('#2a6fb8')))}
+  for(let i=-4;i<4;i++)F.push(...box(i*.55+.275,1.3,-4.85,.275,.03,.4,T)); // estabilizador horizontal que une las dos derivas
+  spL+=S.M/100*.8;spR+=S.M/100*.8; // las dos hélices giran con la misma potencia
+  F.push(...cone(3.2,-.05,.17,3.85,hx(eng(S.M))),blade(0,-.05,3.45,spL,K),blade(0,-.05,3.45,spL+Math.PI/2,K),
+         ...cone(-1.9,.15,.18,-2.6,hx(eng(S.M))),blade(0,.15,-2.25,spR,K),blade(0,.15,-2.25,spR+Math.PI/2,K));
+  if(S.gear=='DESPLEGADO')F.push(strip([-.4,-.4,.3],[-.9,-.85,.3],.04,Gy),strip([.4,-.4,.3],[.9,-.85,.3],.04,Gy),...box(-.9,-.97,.3,.08,.14,.14,K),...box(.9,-.97,.3,.08,.14,.14,K),
+    ...box(0,-.65,2.4,.04,.25,.04,Gy),...box(0,-.93,2.4,.07,.13,.13,K));
+  return F}
+function draw3(){
+  const cv=$('c3'),g=cv.getContext('2d'),r0=cv.getBoundingClientRect(),dp=window.devicePixelRatio||1,W=r0.width,H=r0.height;if(!W||!H)return;
+  if(cv.width!==Math.round(W*dp)||cv.height!==Math.round(H*dp)){cv.width=Math.round(W*dp);cv.height=Math.round(H*dp)}
+  g.setTransform(dp,0,0,dp,0,0);g.clearRect(0,0,W,H);g.lineJoin='round';const sc=Math.min(W/14,H/6.8);
+  const cr=Math.cos(S.roll*D),sr=Math.sin(S.roll*D),cp=Math.cos(S.pitch*D),sp=Math.sin(S.pitch*D),cy=Math.cos(.55),sy=Math.sin(.55),ct=Math.cos(.28),st=Math.sin(.28);
+  const B=([x,y,z])=>{const X=x*cr+y*sr,Y=-x*sr+y*cr;return[X,Y*cp+z*sp,-Y*sp+z*cp]}; // roll (eje del fuselaje) y luego cabeceo
+  const T=v=>{const[X,Y,Z]=B(v),X3=X*cy+Z*sy,Z3=-X*sy+Z*cy,Y4=Y*ct+Z3*st,Z4=-Y*st+Z3*ct,k=1/(1+Z4*.03);return[W*.56+X3*k*sc,H*.5-Y4*k*sc,Z4]};
+  const L=[.3,.8,-.4],out=planeFaces().map(f=>{const p=f.v.map(T),a=B(f.v[0]),b=B(f.v[1]),c=B(f.v[f.v.length-1]);
+    const u=[b[0]-a[0],b[1]-a[1],b[2]-a[2]],w=[c[0]-a[0],c[1]-a[1],c[2]-a[2]],n=[u[1]*w[2]-u[2]*w[1],u[2]*w[0]-u[0]*w[2],u[0]*w[1]-u[1]*w[0]],m=Math.hypot(...n)||1;
+    return{p,z:p.reduce((s,q)=>s+q[2],0)/p.length,sh:.45+.55*Math.abs((n[0]*L[0]+n[1]*L[1]+n[2]*L[2])/m/.92),c:f.c}}).sort((a,b)=>b.z-a.z);
+  for(const f of out){g.beginPath();f.p.forEach((q,i)=>i?g.lineTo(q[0],q[1]):g.moveTo(q[0],q[1]));g.closePath();
+    g.fillStyle=`rgb(${f.c.map(v=>Math.round(v*f.sh)).join(',')})`;g.fill();g.strokeStyle='rgba(0,0,0,.4)';g.lineWidth=.7;g.stroke()}
+  // escala de altura en pies (E2 desde 1,000 · E3 desde 18,000 · E4 desde 20,000)
+  const y0=H-34,y1=34,Y=h=>y0-(y0-y1)*Math.min(h,22000)/22000;g.font='11px ui-monospace,Consolas,monospace';g.textBaseline='middle';g.strokeStyle='#2a3950';g.lineWidth=2;
+  g.beginPath();g.moveTo(34,y0);g.lineTo(34,y1);g.stroke();
+  [[0,'E1',6],[1000,'E2',-5],[18000,'E3',0],[20000,'E4',0]].forEach(([h,e,o],i)=>{g.fillStyle=S.st==i+1?'#38d6ff':'#4a5870';g.fillRect(28,Y(h)-1,12,2);g.fillText(e+' · '+h.toLocaleString('en-US'),46,Y(h)+o)});
+  g.fillStyle='#ffc23d';g.beginPath();g.moveTo(16,Y(S.h));g.lineTo(26,Y(S.h)-6);g.lineTo(26,Y(S.h)+6);g.fill();
+  g.fillStyle='#7d8ba1';g.fillText(Math.round(S.h).toLocaleString('en-US')+' ft',8,H-12);g.textAlign='right';g.fillText('Ambas hélices = control Motores',W-10,H-12);g.textAlign='left'}
+
+// ---- Salida: controles hacia la ESP32 ----
+function tx(){if(!conn)return;try{conn.send(JSON.stringify({motores:S.M,permiso:$('pe').checked,descenso_autorizado:$('de').checked,riesgo_colision:$('co').checked}))}catch{}}
+$('sm').oninput=e=>{S.M=+e.target.value;tx();render()};
+document.querySelectorAll('#pre button').forEach(b=>b.onclick=()=>{S.M=+b.dataset.v;$('sm').value=S.M;tx();render()});
+['pe','de','co'].forEach(i=>$(i).onchange=tx);
+const fillR=el=>el.style.setProperty('--v',((el.value-el.min)/(el.max-el.min)*100)+'%');
+['d1','d2','d3'].forEach(i=>{fillR($(i));$(i).oninput=e=>{fillR(e.target);$(i+'v').textContent=(+e.target.value).toLocaleString('en-US')}});
+const frame=()=>({estado:+$('d0').value,roll:+$('d1').value,pitch:+$('d2').value,h:+$('d3').value,modo_despegue:$('d4').checked,alarma:$('d5').checked,advertencia:$('d6').checked,buzzer:$('d7').checked,mensajes:$('d8').value.split(';').map(x=>x.trim()).filter(Boolean)});
+
+$('src').onchange=()=>$('demop').className='p'+($('src').value=='demo'?'':' hide');$('src').onchange();
+$('cn').onclick=async()=>{
+  if($('cn').dataset.on){location.reload();return}
+  const v=$('src').value;$('cn').dataset.on=1;$('cn').textContent='Desconectar';demo=v=='demo';
+  if(v=='ser')try{
+    const port=await navigator.serial.requestPort();await port.open({baudRate:115200});
+    const enc=new TextEncoderStream();enc.readable.pipeTo(port.writable);const wr=enc.writable.getWriter();conn={send:s=>wr.write(s+'\n')};
+    const dec=new TextDecoderStream();port.readable.pipeTo(dec.writable);const rd=dec.readable.getReader();let b='';
+    (async()=>{for(;;){const{value,done}=await rd.read();if(done)break;b+=value;let i;while((i=b.indexOf('\n'))>=0){parse(b.slice(0,i).trim());b=b.slice(i+1)}}})()
+  }catch(e){delete $('cn').dataset.on;$('cn').textContent='Conectar';$('ct').textContent='Error: '+e.message}};
+setInterval(()=>{if(demo&&$('cn').dataset.on)ingest(frame());else render();if(++tick%2==0)tx()},50);
+render();
+</script></body></html>

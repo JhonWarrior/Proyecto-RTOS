@@ -1,16 +1,13 @@
 #include "BluetoothSerial.h"
 #include <ArduinoJson.h>
 
-/*
- * CAMBIOS respecto a la version anterior:
- *  1. Esta ESP32 ahora es MAESTRA y se conecta al HC-05 del avion.
- *  2. Los datos del avion llegan en trama: AA 55 + 24 bytes + checksum.
- *  3. Se reconecta sola si se pierde el enlace.
- * El resto (maquina de estados, JSON al HTML) no cambio.
- */
+#define NOMBRE_HC05   "HC-05"   // cámbialo si renombraste el módulo (AT+NAME)
+#define PIN_HC05      "1234"    // PIN de fábrica del HC-05
 
-#define NOMBRE_HC05   "HC-05"   // cambialo si renombraste el modulo (AT+NAME)
-#define PIN_HC05      "1234"    // PIN de fabrica del HC-05
+// Criterio de turbulencia (documentar en el reporte)
+#define TURB_DEG      15.0f     // cambio angular mínimo entre dos lecturas
+#define TURB_MS       250       // intervalo máximo entre esas dos lecturas
+#define TURB_HOLD_MS  2500      // tiempo que se mantiene el mensaje "TURBULENCIA"
 
 enum Estado{S1, S2, S3, S4};
 
@@ -28,31 +25,20 @@ struct DatosBT {
     uint8_t inicio;
     uint8_t duty[6];
     bool buzzer;
-    uint8_t motor_inf;  //Motor trasero
-    uint8_t motor_sup;  //Motor delantero
+    // Los dos motores comparten el mismo PWM: se manda el mismo valor
+    // en ambos campos para no cambiar la trama que espera el STM32.
+    uint8_t motor_inf;
+    uint8_t motor_sup;
     bool permiso;
 };
 
-DatosBT envio = {
-  255,
-  {0, 0, 0, 0, 0, 0},
-  false,
-  0,
-  0,
-  false
-};
-BMI_Datos avion =
-{
-  0,
-  0,
-  0,
-  0,
-  0,
-  0
-};
+DatosBT envio = {255, {0, 0, 0, 0, 0, 0}, false, 0, 0, false};
+BMI_Datos avion = {0, 0, 0, 0, 0, 0};
 BluetoothSerial SerialBT;
 
 TaskHandle_t Task1, Task2, Task3, Task4;
+
+SemaphoreHandle_t mtx;
 
 void F_receiveData(void *p);
 void F_receiveHTML(void *p);
@@ -60,15 +46,17 @@ void F_estados(void *p);
 void F_send(void *p);
 
 //VARIABLES
-Estado estado_actual = S1;
+volatile Estado estado_actual = S1;
 bool modo_despegue = true;
 bool tren_desplegado = true;
 bool riesgo_colision = false;
 bool descenso_autorizado = false;
+unsigned long t_turb = 0;      // instante de la última turbulencia detectada
 
 
 void setup() {
   Serial.begin(115200);
+  mtx = xSemaphoreCreateMutex();
 
   // true = modo maestro: esta ESP32 inicia la conexion
   SerialBT.begin("ESP32_Receptora", true);
@@ -77,7 +65,7 @@ void setup() {
   SerialBT.setPin(PIN_HC05, 4);
   // (En el core 2.x seria: SerialBT.setPin(PIN_HC05);)
 
-  Serial.println("Conectando con el HC-05 del avion...");
+  Serial.println("Conectando con el HC-05 del avion...");   // el tablero ignora lineas que no son JSON
   if (SerialBT.connect(NOMBRE_HC05))
     Serial.println("Conexion exitosa");
   else
@@ -107,6 +95,7 @@ void F_receiveData(void *p)
   uint8_t estado = 0;
   uint8_t idx = 0;
   uint8_t suma = 0;
+  unsigned long t_prev = 0;   // instante de la lectura anterior (para turbulencia)
 
   while(1)
   {
@@ -136,6 +125,16 @@ void F_receiveData(void *p)
           {
             BMI_Datos nuevo;
             memcpy(&nuevo, buf, sizeof(nuevo));
+            unsigned long ahora = millis();
+
+            xSemaphoreTake(mtx, portMAX_DELAY);
+
+            // [CAMBIO 3] Turbulencia: salto brusco de roll o pitch entre lecturas consecutivas
+            if (t_prev != 0 && (ahora - t_prev) <= TURB_MS &&
+                (fabsf(nuevo.roll  - avion.roll)  >= TURB_DEG ||
+                 fabsf(nuevo.pitch - avion.pitch) >= TURB_DEG))
+              t_turb = ahora;
+            t_prev = ahora;
 
             // 'h' se calcula aqui, no viene del avion
             avion.roll  = nuevo.roll;
@@ -144,13 +143,14 @@ void F_receiveData(void *p)
             avion.ay    = nuevo.ay;
             avion.az    = nuevo.az;
 
-            if(estado_actual != S1)
+            // [CAMBIO 1] pitch positivo sube, pitch negativo baja (antes: h -= pitch sumaba)
+            if(estado_actual != S1 && fabsf(avion.pitch) > 2)
             {
-              if(avion.pitch > 2)
-                avion.h += avion.pitch;
-              else if(avion.pitch < -2)
-                avion.h -= avion.pitch;
+              avion.h += avion.pitch;
+              if(avion.h < 0) avion.h = 0;
             }
+
+            xSemaphoreGive(mtx);
           }
           estado = 0;
           break;
@@ -180,26 +180,21 @@ void F_receiveHTML(void *p)
                 deserializeJson(doc, mensaje);
 
             if (!error &&
-                doc["motorIzq"].is<int>() &&
-                doc["motorDer"].is<int>() &&
+                doc["motores"].is<int>() &&
                 doc["permiso"].is<bool>() &&
                 doc["descenso_autorizado"].is<bool>() &&
                 doc["riesgo_colision"].is<bool>()) {
 
-                envio.motor_inf =
-                    doc["motorIzq"].as<int>();
+                xSemaphoreTake(mtx, portMAX_DELAY);
 
-                envio.motor_sup =
-                    doc["motorDer"].as<int>();
+                int m = constrain(doc["motores"].as<int>(), 0, 100);
+                envio.motor_inf = (uint8_t)m;
+                envio.motor_sup = (uint8_t)m;
+                envio.permiso   = doc["permiso"].as<bool>();
+                descenso_autorizado = doc["descenso_autorizado"].as<bool>();
+                riesgo_colision     = doc["riesgo_colision"].as<bool>();
 
-                envio.permiso =
-                    doc["permiso"].as<bool>();
-
-                descenso_autorizado =
-                    doc["descenso_autorizado"].as<bool>();
-
-                riesgo_colision =
-                    doc["riesgo_colision"].as<bool>();
+                xSemaphoreGive(mtx);
             }
 
             mensaje = "";
@@ -216,76 +211,86 @@ void F_receiveHTML(void *p)
 
 void F_estados(void *p)
 {
-  //bool descendiendo = false;
-  bool solicitud_regresar_E3 = false;
-  bool turbulencia_detectada = false;
+  // [CAMBIO 6] true = en E2 se está descendiendo; false = se está ascendiendo
+  bool descendiendo = false;
 
   while (1) {
     bool f_alarma = false;
     bool f_advertencia = false;
+    bool buzzer = false;
+
+    // [CAMBIO 9] Copia de los datos compartidos (se suelta el mutex lo antes posible)
+    xSemaphoreTake(mtx, portMAX_DELAY);
+    BMI_Datos av   = avion;
+    uint8_t m      = envio.motor_inf;     // potencia de los motores (ambos iguales)
+    bool permiso   = envio.permiso;
+    bool desc_aut  = descenso_autorizado;
+    bool colision  = riesgo_colision;
+    bool turb      = (t_turb != 0) && (millis() - t_turb < TURB_HOLD_MS);
+    xSemaphoreGive(mtx);
+
+    // [CAMBIO 8] Tren segun la altura: < 1000 desplegado, >= 1000 retraido
+    tren_desplegado = (av.h < 1000);
 
     //Para el HTML
     JsonDocument doc;
     JsonArray mensajes = doc["mensajes"].to<JsonArray>();
 
-    envio.buzzer = false;
     switch(estado_actual){
       case S1:
         if(modo_despegue){
-          if(envio.permiso){
-            if(envio.motor_inf == 100 && envio.motor_sup == 100){
-              tren_desplegado = false;
+          if(permiso){
+            if(m == 100){
               mensajes.add("DESPEGUE");
-              //descendiendo = false;
+              descendiendo = false;
               estado_actual = S2;
             }
             else{
               f_advertencia = true;
-              envio.buzzer = true;
+              buzzer = true;
               mensajes.add("MOTORES < 100%: DESPEGUE NO PERMITIDO");
             }
           }
         }
         else{
-          tren_desplegado = true;
           mensajes.add(tren_desplegado ? "TREN DESPLEGADO" : "TREN RETRAIDO");
-          if(envio.motor_inf < 20 && envio.motor_sup < 20)
+          if(m < 20)
             modo_despegue = true;
         }
         break;
 
       case S2:
-        //Si no desciende
-        if(avion.pitch > 0){
-          if(envio.motor_inf < 100 || envio.motor_sup < 100){
+        // [CAMBIO 6] Un cabeceo claramente negativo inicia el descenso; uno de ascenso (>= 20) lo cancela
+        if(!descendiendo && av.pitch < -2)  descendiendo = true;
+        else if(descendiendo && av.pitch >= 20) descendiendo = false;
+
+        if(!descendiendo){
+          // Ascenso
+          if(m < 100){
             f_alarma = true;
-            envio.buzzer = true;
-            if(envio.motor_inf < 100){
-              mensajes.add("FALLO EN MOTOR INFERIOR: ATERRIZAJE FORZOSO");
-            }
-            else{
-              mensajes.add("FALLO EN MOTOR SUPERIOR: ATERRIZAJE FORZOSO");
-            }
-            //descendiendo = true;
+            buzzer = true;
+            mensajes.add("FALLO EN MOTORES: ATERRIZAJE FORZOSO");
           }
-          //Cabeceo, se cambia por pitch
-          else if(avion.pitch < 20 || avion.pitch > 30){
+          // Sin fallo de motor: se evalua el cabeceo
+          if(av.pitch < 20 || av.pitch > 30){
             f_alarma = true;
-            envio.buzzer = true;
+            buzzer = true;
             mensajes.add("PELIGRO: AJUSTAR ANGULO. POSIBLE PERDIDA DE CONTROL");
           }
-          //Cuando se llega a 18kft cambia al estado 3
-          else if(avion.h > 18000){
+          //Cuando se llega a 18kft cambia al estado 3 (sólo si no hay alarmas)
+          if(!f_alarma && av.h > 18000){
             estado_actual = S3;
           }
         }
         else{
-          if(envio.motor_inf <= 30 && envio.motor_sup <= 30){
+          // Descenso
+          if(m <= 30){
             mensajes.add("PREPARACION PARA ATERRIZAR");
-            tren_desplegado = true;
             modo_despegue = false;
-            if(avion.h < 1000)
+            if(av.h < 1000){
+              descendiendo = false;
               estado_actual = S1;
+            }
           }
           else{
             mensajes.add("REDUCIR POTENCIA A 30%");
@@ -294,29 +299,26 @@ void F_estados(void *p)
         break;
 
       case S3:
-        //Cabeceo, cambiado por pitch
-        if(avion.pitch < -10 || avion.pitch > 10){
+        if(av.pitch < -10 || av.pitch > 10){
           f_advertencia = true;
           mensajes.add("CABECEO FUERA DE RANGO");
         }
-        if(envio.motor_inf < 70 || envio.motor_sup < 70){
+        // [CAMBIO 7] Con el descenso autorizado la potencia baja a 50% a propósito
+        if(!desc_aut && m < 70){
           f_advertencia = true;
           mensajes.add("POTENCIA < 70%");
         }
 
-        if(avion.h > 20000)
-          estado_actual = S4;
-
-        if(riesgo_colision){
+        // [CAMBIO 2] E3 -> E4 solo con riesgo de colision (antes tambien pasaba solo por h > 20000)
+        if(colision){
           mensajes.add("RIESGO DE COLISION: TECHO DE VUELO");
-          if(avion.h > 20000)
+          if(av.h > 20000)
             estado_actual = S4;
         }
-        //descenso_autorizado
-        else if(descenso_autorizado){
+        else if(desc_aut){
           mensajes.add("DESCENSO AUTORIZADO");
-          if(envio.motor_inf <= 50 && envio.motor_sup <= 50){
-            //descendiendo = true;
+          if(m <= 50){
+            descendiendo = true;
             estado_actual = S2;
           }
           else
@@ -326,52 +328,53 @@ void F_estados(void *p)
 
       case S4:
         f_alarma = true;
-        envio.buzzer = true;
-        //if(!riesgo_colision && !solicitud_regresar_E3)
-          //solicitud_regresar_E3 = true;
-        if (!riesgo_colision) {
-          mensajes.add("TECHO DE VUELO: REGRESE A E3");
-          //solicitud_regresar_E3 = false;
-          if(avion.h < 20000)
-            estado_actual = S3;
-        }
-        else
-          mensajes.add("RIESGO DE COLISION: TECHO DE VUELO");
+        buzzer = true;
+        mensajes.add("TECHO DE VUELO: REGRESE A E3");     // instruccion
+        if(colision)
+          mensajes.add("CAUSA: RIESGO DE COLISION");      // causa de la transicion
+        else if(av.h < 20000)
+          estado_actual = S3;
         break;
     }
-///////////////////////////////////////////////////////
+
     if(estado_actual != S1){
-      //Alabeo, cambiado por roll
-      if(avion.roll > 45 || avion.roll < -45){
+      // [CAMBIO 5] Giros segun el signo del alabeo (roll > 0 = derecha)
+      if(av.roll > 3)       mensajes.add("GIRO A LA DERECHA");
+      else if(av.roll < -3) mensajes.add("GIRO A LA IZQUIERDA");
+
+      if(av.roll > 45 || av.roll < -45){
         f_alarma = true;
-        envio.buzzer = true;
+        buzzer = true;
         mensajes.add("WARNING: OVERBANKING");
       }
-      if(turbulencia_detectada){
+      if(turb){
         f_advertencia = true;
         mensajes.add("TURBULENCIA");
       }
     }
+
+    // El buzzer se envia al avion en F_send
+    xSemaphoreTake(mtx, portMAX_DELAY);
+    envio.buzzer = buzzer;
+    xSemaphoreGive(mtx);
+
 /*/////////////////////////////////////////////////////
   DATOS QUE SE ENVIAN AL HTML
 ////////////////////////////////////////////////////*/
-
-
     doc["estado"] = (int)estado_actual + 1;
 
     // Sensores
-    doc["roll"] = avion.roll;
-    doc["pitch"] = avion.pitch;
-    doc["h"] = avion.h;
+    doc["roll"] = av.roll;
+    doc["pitch"] = av.pitch;
+    doc["h"] = av.h;               // en pies
 
     doc["modo_despegue"] = modo_despegue;
     doc["tren_desplegado"] = tren_desplegado;
 
-
     // Indicadores
     doc["alarma"] = f_alarma;
     doc["advertencia"] = f_advertencia;
-    doc["buzzer"] = envio.buzzer;
+    doc["buzzer"] = buzzer;
 
     // Transmitir JSON al HTML
     serializeJson(doc, Serial);
@@ -382,16 +385,19 @@ void F_estados(void *p)
 }
 
 
-
 void F_send(void *p)
 {
   while(1)
   {
     if(SerialBT.connected())
     {
+      xSemaphoreTake(mtx, portMAX_DELAY);
+      DatosBT copia = envio;        // copia atomica de la trama
+      xSemaphoreGive(mtx);
+
       // 'inicio' = 255 sirve al STM32 para sincronizar la trama
-      envio.inicio = 255;
-      SerialBT.write((uint8_t*)&envio, sizeof(envio));
+      copia.inicio = 255;
+      SerialBT.write((uint8_t*)&copia, sizeof(copia));
     }
     vTaskDelay(10/portTICK_PERIOD_MS);
   }
